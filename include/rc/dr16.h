@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "bsp/uart.h"
 
 namespace rc::dr16 {
@@ -22,9 +24,12 @@ namespace rc::dr16 {
         keyboard_u keyboard;
         int16_t reserved;
         uint32_t timestamp;
+        bool valid; // At least one complete frame; use timestamp (ms) for freshness.
     } data_t;
 
+    // Unsynchronized live view; task consumers should use state().
     const data_t *data();
     data_t state();
+    // Register once at startup. The UART RX ISR decodes incoming frames.
     void init(bsp_uart_e port);
 }

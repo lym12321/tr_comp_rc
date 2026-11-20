@@ -1,13 +1,12 @@
 //
 // Created by fish on 2026/1/9.
 //
-
 #include "rc/dr16.h"
 
-#include <algorithm>
 #include <cstring>
-#include <bsp/time.h>
-#include <bsp/sys.h>
+
+#include "bsp/sys.h"
+#include "bsp/time.h"
 
 using namespace rc::dr16;
 
@@ -33,18 +32,20 @@ typedef struct {
     uint8_t mouse_l : 8, mouse_r : 8;
     uint16_t keyboard : 16, reserved : 16;
 } __attribute__((packed)) bsp_rc_raw_t;
+
 static uint8_t rx_stream[sizeof(bsp_rc_raw_t) * 2];
 static size_t rx_size;
 
-static void callback(bsp_uart_e device, const uint8_t *data, size_t size) {
+static void callback(bsp_uart_e, const uint8_t *data, size_t size) {
     static_assert(sizeof(bsp_rc_raw_t) * 8 == 128 + 16);
     if (data == nullptr || size == 0) return;
-    if (size > sizeof(rx_stream)) {
+
+    if (size >= sizeof(rx_stream)) {
         data += size - sizeof(rx_stream);
         size = sizeof(rx_stream);
         rx_size = 0;
     } else if (size > sizeof(rx_stream) - rx_size) {
-        const size_t keep = std::min(rx_size, sizeof(rx_stream) - size);
+        const size_t keep = sizeof(rx_stream) - size;
         memmove(rx_stream, rx_stream + rx_size - keep, keep);
         rx_size = keep;
     }
@@ -63,27 +64,34 @@ static void callback(bsp_uart_e device, const uint8_t *data, size_t size) {
         }
 
         data_t next = {};
-        next.rc_l[0] = (int16_t) ((int16_t) raw.ch2 - 1024), next.rc_l[1] = (int16_t) ((int16_t) raw.ch3 - 1024);
-        next.rc_r[0] = (int16_t) ((int16_t) raw.ch0 - 1024), next.rc_r[1] = (int16_t) ((int16_t) raw.ch1 - 1024);
-        next.s_l = (int8_t) (raw.s2 == 3 ? 0 : raw.s2 == 2 ? -1 : 1);
-        next.s_r = (int8_t) (raw.s1 == 3 ? 0 : raw.s1 == 2 ? -1 : 1);
-        next.mouse_x = raw.mouse_x, next.mouse_y = raw.mouse_y, next.mouse_z = raw.mouse_z;
-        next.mouse_l = raw.mouse_l, next.mouse_r = raw.mouse_r;
-        next.keyboard.raw = raw.keyboard, next.reserved = (int16_t) (1024 - raw.reserved);
-        next.timestamp = bsp_time_get_ms();
+        next.rc_l[0] = static_cast<int16_t>(static_cast<int16_t>(raw.ch2) - 1024);
+        next.rc_l[1] = static_cast<int16_t>(static_cast<int16_t>(raw.ch3) - 1024);
+        next.rc_r[0] = static_cast<int16_t>(static_cast<int16_t>(raw.ch0) - 1024);
+        next.rc_r[1] = static_cast<int16_t>(static_cast<int16_t>(raw.ch1) - 1024);
+        next.s_l = static_cast<int8_t>(raw.s2 == 3 ? 0 : raw.s2 == 2 ? -1 : 1);
+        next.s_r = static_cast<int8_t>(raw.s1 == 3 ? 0 : raw.s1 == 2 ? -1 : 1);
+        next.mouse_x = raw.mouse_x;
+        next.mouse_y = raw.mouse_y;
+        next.mouse_z = raw.mouse_z;
+        next.mouse_l = raw.mouse_l;
+        next.mouse_r = raw.mouse_r;
+        next.keyboard.raw = raw.keyboard;
+        next.reserved = static_cast<int16_t>(1024 - raw.reserved);
+        next.timestamp = bsp_time_get_ms_isr();
+        next.valid = true;
 
-        const unsigned long state = bsp_sys_enter_critical();
+        const unsigned long update_state = bsp_sys_enter_critical();
         data_ = next;
-        bsp_sys_exit_critical(state);
+        bsp_sys_exit_critical(update_state);
         offset += sizeof(bsp_rc_raw_t);
     }
 
-    if (offset > 0) {
-        memmove(rx_stream, rx_stream + offset, rx_size - offset);
+    if (offset != 0) {
         rx_size -= offset;
+        memmove(rx_stream, rx_stream + offset, rx_size);
     }
 }
 
 void rc::dr16::init(bsp_uart_e port) {
-    bsp_uart_set_callback(port, callback);
+    BSP_ASSERT(bsp_uart_set_callback(port, callback) == BSP_STATUS_OK);
 }

@@ -14,7 +14,27 @@ namespace rc::ht10 {
     static data_t data_;
 }
 
-const data_t* rc::ht10::data() {
+namespace {
+constexpr size_t sbus_frame_size = 25;
+constexpr uint8_t sbus_head = 0x0Fu;
+constexpr uint8_t sbus_end = 0x00u;
+constexpr uint8_t sbus_flag_frame_lost = 0x04u;
+constexpr uint8_t sbus_flag_failsafe = 0x08u;
+constexpr uint16_t sbus_min = 172u;
+constexpr uint16_t sbus_max = 1811u;
+
+bool channel_in_range(uint16_t v) {
+    return v >= sbus_min && v <= sbus_max;
+}
+
+int8_t decode_switch(uint16_t v) {
+    if (v < 500u) return 1;
+    if (v > 1500u) return -1;
+    return 0;
+}
+}
+
+const data_t *rc::ht10::data() {
     return &data_;
 }
 
@@ -25,37 +45,10 @@ data_t rc::ht10::state() {
     return copy;
 }
 
-typedef struct {
-    uint8_t head;
-
-    uint16_t r_x : 11;          // CH1 右摇杆 左右
-    uint16_t r_y : 11;          // CH2 右摇杆 上下
-    uint16_t l_y  : 11;         // CH3 左摇杆 上下（油门/俯仰）
-    uint16_t l_x  : 11;         // CH4 左摇杆 左右（偏航）
-
-    uint16_t swa : 11;          // CH5 三段开关A
-    uint16_t swb : 11;          // CH6 三段开关B
-    uint16_t swc : 11;          // CH7 三段开关C
-    uint16_t swd : 11;          // CH8 三段开关D
-
-    uint16_t vra : 11;          // CH9 左旋钮
-    uint16_t vrb : 11;          // CH10 右旋钮
-
-    uint16_t ch11 : 11;
-    uint16_t ch12 : 11;
-    uint16_t ch13 : 11;
-    uint16_t ch14 : 11;
-    uint16_t ch15 : 11;
-    uint16_t ch16 : 11;
-
-    uint8_t status, end;
-} __attribute__((packed)) ht10_raw_t;
-
-static uint8_t rx_stream[sizeof(ht10_raw_t) * 2];
+static uint8_t rx_stream[sbus_frame_size * 2];
 static size_t rx_size;
 
 static void callback(bsp_uart_e, const uint8_t *data, size_t size) {
-    static_assert(sizeof(ht10_raw_t) * 8 == 11 * 16 + 8 * 3);
     if (data == nullptr || size == 0) return;
 
     if (size >= sizeof(rx_stream)) {
@@ -71,33 +64,71 @@ static void callback(bsp_uart_e, const uint8_t *data, size_t size) {
     rx_size += size;
 
     size_t offset = 0;
-    while (offset + sizeof(ht10_raw_t) <= rx_size) {
-        ht10_raw_t raw;
-        memcpy(&raw, rx_stream + offset, sizeof raw);
-        if (raw.head != 0x0f || raw.end != 0x00) {
+    while (offset + sbus_frame_size <= rx_size) {
+        const uint8_t *f = rx_stream + offset;
+        if (f[0] != sbus_head || f[24] != sbus_end) {
+            offset++;
+            continue;
+        }
+
+        const uint8_t status = f[23];
+        if ((status & sbus_flag_failsafe) != 0u) {
+            /* Failsafe directly invalidates HT10 output without refreshing online timestamp. */
+            const unsigned long update_state = bsp_sys_enter_critical();
+            data_t cleared = {};
+            cleared.status = status;
+            cleared.timestamp = data_.timestamp;
+            cleared.valid = false;
+            data_ = cleared;
+            bsp_sys_exit_critical(update_state);
+            offset += sbus_frame_size;
+            continue;
+        }
+        if ((status & sbus_flag_frame_lost) != 0u) {
+            /* Retain last valid state and timestamp so application timeout can decide. */
+            offset += sbus_frame_size;
+            continue;
+        }
+
+        const uint16_t r_x = static_cast<uint16_t>((f[1] | (f[2] << 8)) & 0x07FFu);
+        const uint16_t r_y = static_cast<uint16_t>(((f[2] >> 3) | (f[3] << 5)) & 0x07FFu);
+        const uint16_t l_y = static_cast<uint16_t>(((f[3] >> 6) | (f[4] << 2) | (f[5] << 10)) & 0x07FFu);
+        const uint16_t l_x = static_cast<uint16_t>(((f[5] >> 1) | (f[6] << 7)) & 0x07FFu);
+        const uint16_t swa = static_cast<uint16_t>(((f[6] >> 4) | (f[7] << 4)) & 0x07FFu);
+        const uint16_t swb = static_cast<uint16_t>(((f[7] >> 7) | (f[8] << 1) | (f[9] << 9)) & 0x07FFu);
+        const uint16_t swc = static_cast<uint16_t>(((f[9] >> 2) | (f[10] << 6)) & 0x07FFu);
+        const uint16_t swd = static_cast<uint16_t>(((f[10] >> 5) | (f[11] << 3)) & 0x07FFu);
+        const uint16_t vra = static_cast<uint16_t>((f[12] | (f[13] << 8)) & 0x07FFu);
+        const uint16_t vrb = static_cast<uint16_t>(((f[13] >> 3) | (f[14] << 5)) & 0x07FFu);
+
+        if (!channel_in_range(r_x) || !channel_in_range(r_y) ||
+            !channel_in_range(l_x) || !channel_in_range(l_y) ||
+            !channel_in_range(swa) || !channel_in_range(swb) ||
+            !channel_in_range(swc) || !channel_in_range(swd) ||
+            !channel_in_range(vra) || !channel_in_range(vrb)) {
             offset++;
             continue;
         }
 
         data_t next = {};
-        next.rc_l[0] = static_cast<int16_t>(raw.l_x - 992);
-        next.rc_l[1] = static_cast<int16_t>(raw.l_y - 992);
-        next.rc_r[0] = static_cast<int16_t>(raw.r_x - 992);
-        next.rc_r[1] = static_cast<int16_t>(raw.r_y - 992);
-        next.swa = static_cast<int8_t>(raw.swa == 992 ? 0 : raw.swa == 192 ? 1 : -1);
-        next.swb = static_cast<int8_t>(raw.swb == 992 ? 0 : raw.swb == 192 ? 1 : -1);
-        next.swc = static_cast<int8_t>(raw.swc == 992 ? 0 : raw.swc == 192 ? 1 : -1);
-        next.swd = static_cast<int8_t>(raw.swd == 992 ? 0 : raw.swd == 192 ? 1 : -1);
-        next.vra = static_cast<int16_t>(raw.vra - 992);
-        next.vrb = static_cast<int16_t>(raw.vrb - 992);
-        next.status = raw.status;
+        next.rc_l[0] = static_cast<int16_t>(static_cast<int16_t>(l_x) - 992);
+        next.rc_l[1] = static_cast<int16_t>(static_cast<int16_t>(l_y) - 992);
+        next.rc_r[0] = static_cast<int16_t>(static_cast<int16_t>(r_x) - 992);
+        next.rc_r[1] = static_cast<int16_t>(static_cast<int16_t>(r_y) - 992);
+        next.swa = decode_switch(swa);
+        next.swb = decode_switch(swb);
+        next.swc = decode_switch(swc);
+        next.swd = decode_switch(swd);
+        next.vra = static_cast<int16_t>(static_cast<int16_t>(vra) - 992);
+        next.vrb = static_cast<int16_t>(static_cast<int16_t>(vrb) - 992);
+        next.status = status;
         next.timestamp = bsp_time_get_ms_isr();
         next.valid = true;
 
         const unsigned long update_state = bsp_sys_enter_critical();
         data_ = next;
         bsp_sys_exit_critical(update_state);
-        offset += sizeof(ht10_raw_t);
+        offset += sbus_frame_size;
     }
 
     if (offset != 0) {

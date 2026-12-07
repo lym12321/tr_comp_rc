@@ -14,7 +14,23 @@ namespace rc::dr16 {
     static data_t data_;
 }
 
-const data_t* rc::dr16::data() {
+namespace {
+constexpr size_t dr16_frame_size = 18;
+
+int16_t read_le16(const uint8_t *p) {
+    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint16_t read_u16(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+bool channel_in_range(uint16_t ch) {
+    return ch >= 364 && ch <= 1684;
+}
+}
+
+const data_t *rc::dr16::data() {
     return &data_;
 }
 
@@ -25,71 +41,65 @@ data_t rc::dr16::state() {
     return copy;
 }
 
-typedef struct {
-    uint16_t ch0 : 11, ch1 : 11, ch2 : 11, ch3 : 11;
-    uint8_t s1 : 2, s2 : 2;
-    int16_t mouse_x : 16, mouse_y : 16, mouse_z : 16;
-    uint8_t mouse_l : 8, mouse_r : 8;
-    uint16_t keyboard : 16, reserved : 16;
-} __attribute__((packed)) bsp_rc_raw_t;
-
-static uint8_t rx_stream[sizeof(bsp_rc_raw_t) * 2];
-static size_t rx_size;
-
 static void callback(bsp_uart_e, const uint8_t *data, size_t size) {
-    static_assert(sizeof(bsp_rc_raw_t) * 8 == 128 + 16);
-    if (data == nullptr || size == 0) return;
+    /* UART ReceiveToIdle DMA delivers one complete 18-byte DBUS frame per callback. */
+    if (data == nullptr || size != dr16_frame_size) return;
 
-    if (size >= sizeof(rx_stream)) {
-        data += size - sizeof(rx_stream);
-        size = sizeof(rx_stream);
-        rx_size = 0;
-    } else if (size > sizeof(rx_stream) - rx_size) {
-        const size_t keep = sizeof(rx_stream) - size;
-        memmove(rx_stream, rx_stream + rx_size - keep, keep);
-        rx_size = keep;
-    }
-    memcpy(rx_stream + rx_size, data, size);
-    rx_size += size;
+    const uint16_t ch0 = static_cast<uint16_t>((data[0] | (data[1] << 8)) & 0x07FFu);
+    const uint16_t ch1 = static_cast<uint16_t>(((data[1] >> 3) | (data[2] << 5)) & 0x07FFu);
+    const uint16_t ch2 = static_cast<uint16_t>(((data[2] >> 6) | (data[3] << 2) | (data[4] << 10)) & 0x07FFu);
+    const uint16_t ch3 = static_cast<uint16_t>(((data[4] >> 1) | (data[5] << 7)) & 0x07FFu);
+    const uint8_t s1 = static_cast<uint8_t>((data[5] >> 4) & 0x03u);
+    const uint8_t s2 = static_cast<uint8_t>((data[5] >> 6) & 0x03u);
+    const uint8_t mouse_l = data[12];
+    const uint8_t mouse_r = data[13];
+    const uint16_t keyboard = read_u16(data + 14);
+    const uint16_t reserved = read_u16(data + 16);
 
-    size_t offset = 0;
-    while (offset + sizeof(bsp_rc_raw_t) <= rx_size) {
-        bsp_rc_raw_t raw;
-        memcpy(&raw, rx_stream + offset, sizeof raw);
-        if (raw.ch0 < 364 || raw.ch0 > 1684 || raw.ch1 < 364 || raw.ch1 > 1684 ||
-            raw.ch2 < 364 || raw.ch2 > 1684 || raw.ch3 < 364 || raw.ch3 > 1684 ||
-            raw.s1 < 1 || raw.s1 > 3 || raw.s2 < 1 || raw.s2 > 3) {
-            offset++;
-            continue;
-        }
-
-        data_t next = {};
-        next.rc_l[0] = static_cast<int16_t>(static_cast<int16_t>(raw.ch2) - 1024);
-        next.rc_l[1] = static_cast<int16_t>(static_cast<int16_t>(raw.ch3) - 1024);
-        next.rc_r[0] = static_cast<int16_t>(static_cast<int16_t>(raw.ch0) - 1024);
-        next.rc_r[1] = static_cast<int16_t>(static_cast<int16_t>(raw.ch1) - 1024);
-        next.s_l = static_cast<int8_t>(raw.s2 == 3 ? 0 : raw.s2 == 2 ? -1 : 1);
-        next.s_r = static_cast<int8_t>(raw.s1 == 3 ? 0 : raw.s1 == 2 ? -1 : 1);
-        next.mouse_x = raw.mouse_x;
-        next.mouse_y = raw.mouse_y;
-        next.mouse_z = raw.mouse_z;
-        next.mouse_l = raw.mouse_l;
-        next.mouse_r = raw.mouse_r;
-        next.keyboard.raw = raw.keyboard;
-        next.reserved = static_cast<int16_t>(1024 - raw.reserved);
-        next.timestamp = bsp_time_get_ms_isr();
-        next.valid = true;
-
-        const unsigned long update_state = bsp_sys_enter_critical();
-        data_ = next;
-        bsp_sys_exit_critical(update_state);
-        offset += sizeof(bsp_rc_raw_t);
+    if (!channel_in_range(ch0) || !channel_in_range(ch1) ||
+        !channel_in_range(ch2) || !channel_in_range(ch3) ||
+        s1 < 1 || s1 > 3 || s2 < 1 || s2 > 3 ||
+        mouse_l > 1 || mouse_r > 1 ||
+        (reserved != 0 && !channel_in_range(reserved))) {
+        return;
     }
 
-    if (offset != 0) {
-        rx_size -= offset;
-        memmove(rx_stream, rx_stream + offset, rx_size);
-    }
+    data_t next = {};
+    next.rc_l[0] = static_cast<int16_t>(static_cast<int16_t>(ch2) - 1024);
+    next.rc_l[1] = static_cast<int16_t>(static_cast<int16_t>(ch3) - 1024);
+    next.rc_r[0] = static_cast<int16_t>(static_cast<int16_t>(ch0) - 1024);
+    next.rc_r[1] = static_cast<int16_t>(static_cast<int16_t>(ch1) - 1024);
+    next.s_l = static_cast<int8_t>(s2 == 3 ? 0 : s2 == 2 ? -1 : 1);
+    next.s_r = static_cast<int8_t>(s1 == 3 ? 0 : s1 == 2 ? -1 : 1);
+    next.mouse_x = read_le16(data + 6);
+    next.mouse_y = read_le16(data + 8);
+    next.mouse_z = read_le16(data + 10);
+    next.mouse_l = mouse_l;
+    next.mouse_r = mouse_r;
+    next.keyboard.raw = keyboard;
+    next.keyboard.key.w     = (keyboard >> 0) & 1u;
+    next.keyboard.key.s     = (keyboard >> 1) & 1u;
+    next.keyboard.key.a     = (keyboard >> 2) & 1u;
+    next.keyboard.key.d     = (keyboard >> 3) & 1u;
+    next.keyboard.key.shift = (keyboard >> 4) & 1u;
+    next.keyboard.key.ctrl  = (keyboard >> 5) & 1u;
+    next.keyboard.key.q     = (keyboard >> 6) & 1u;
+    next.keyboard.key.e     = (keyboard >> 7) & 1u;
+    next.keyboard.key.r     = (keyboard >> 8) & 1u;
+    next.keyboard.key.f     = (keyboard >> 9) & 1u;
+    next.keyboard.key.g     = (keyboard >> 10) & 1u;
+    next.keyboard.key.z     = (keyboard >> 11) & 1u;
+    next.keyboard.key.x     = (keyboard >> 12) & 1u;
+    next.keyboard.key.c     = (keyboard >> 13) & 1u;
+    next.keyboard.key.v     = (keyboard >> 14) & 1u;
+    next.keyboard.key.b     = (keyboard >> 15) & 1u;
+    next.reserved = reserved == 0 ? 0 : static_cast<int16_t>(1024 - static_cast<int16_t>(reserved));
+    next.timestamp = bsp_time_get_ms_isr();
+    next.valid = true;
+
+    const unsigned long update_state = bsp_sys_enter_critical();
+    data_ = next;
+    bsp_sys_exit_critical(update_state);
 }
 
 void rc::dr16::init(bsp_uart_e port) {
